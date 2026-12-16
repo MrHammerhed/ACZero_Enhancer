@@ -126,13 +126,13 @@ static int                   g_FastStartup                  = 0;     // 0 = Off,
 static bool                  g_Unlock2PlayerCampaign        = false; // 0 = Single-Player (merge KB+Pad into P1, lock 2P), 1 = Split P1 Pad + P2 KB
 static bool                  g_EnableMenuOverrides          = true;
 static int                   g_MenuAspectMode               = 0;     // 0 = Auto, 1 = Force 16:9, 2 = Force 4:3, 3 = Force 21:9
-static int                   g_ScreenAspect                 = 1;     // 0 = 4:3, 1 = 16:9, 2 = 21:9 (Active aspect ratio; save file always writes 16:9)
+static int                   g_ScreenAspect                 = 1;     // 0 = 4:3, 1 = 16:9, 2 = 21:9, 3 = 16:10 (Active aspect ratio; save file always writes 16:9)
 
 static std::atomic<uint16_t> g_LiveInputButtons{0};
 static std::atomic<int>      g_SuppressInputFramesAfterLogoSkip{0};
 
 static void SaveScreenAspectToIni(int aspect) {
-    if (aspect < 0 || aspect > 2) return;
+    if (aspect < 0 || aspect > 3) return;
     g_ScreenAspect = aspect;
     const std::string ini_str = g_EnhancerIniPath.string();
     const std::string val_str = std::to_string(aspect);
@@ -339,6 +339,7 @@ static void LoadEnhancerConfigIni() {
                 ";   0 = 4:3 Standard\n"
                 ";   1 = 16:9 Widescreen (Default)\n"
                 ";   2 = 21:9 Ultrawide\n"
+                ";   3 = 16:10 (2560x1600)\n"
                 "; The save file on disk always retains standard 16:9 to guarantee clean compatibility.\n"
                 "; Can be toggled in-game via OPTIONS -> DISPLAY SETTINGS -> SCREEN SIZE or edited directly here.\n"
                 "ScreenAspect=1\n",
@@ -366,9 +367,9 @@ static void LoadEnhancerConfigIni() {
 
     const std::string ini_str = g_EnhancerIniPath.string();
     g_ScreenAspect = GetPrivateProfileIntA("Widescreen", "ScreenAspect", -1, ini_str.c_str());
-    if (g_ScreenAspect < 0 || g_ScreenAspect > 2) {
+    if (g_ScreenAspect < 0 || g_ScreenAspect > 3) {
         g_ScreenAspect = GetPrivateProfileIntA("Enhancer", "ScreenAspect", 1, ini_str.c_str());
-        if (g_ScreenAspect < 0 || g_ScreenAspect > 2) g_ScreenAspect = 1;
+        if (g_ScreenAspect < 0 || g_ScreenAspect > 3) g_ScreenAspect = 1;
     }
     g_MenuAspectMode        = ReadEnhancerIniInt("MenuAspectMode",      default_menu_mode);
 }
@@ -684,7 +685,29 @@ static int QueryHdTexGimAspectTier(uint8_t* gim_desc, const char* caller_tag) {
 }
 
 static int GetGameAspectOption() {
-    return (g_ScreenAspect >= 0 && g_ScreenAspect <= 2) ? g_ScreenAspect : 1;
+    return (g_ScreenAspect >= 0 && g_ScreenAspect <= 3) ? g_ScreenAspect : 1;
+}
+static float AspectOptionToFloat(int aspect_opt) {
+    if (aspect_opt == 2) return 21.0f / 9.0f;
+    if (aspect_opt == 3) return 16.0f / 10.0f;
+    if (aspect_opt == 1) return 16.0f / 9.0f;
+    return 4.0f / 3.0f;
+}
+
+static float GetRequestedDisplayAspect(int aspect_opt) {
+    if (aspect_opt == 3) return 16.0f / 10.0f;
+    return AspectOptionToFloat(aspect_opt);
+}
+static bool IsPlausibleDisplaySize(uint32_t w, uint32_t h) {
+    return w >= 320 && w <= 16384 && h >= 200 && h <= 16384;
+}
+static float GetDisplayAspectForDiag(int aspect_opt, uint32_t render_w, uint32_t render_h) {
+    if (aspect_opt == 3) return GetRequestedDisplayAspect(3);
+    float aspect = IsPlausibleDisplaySize(render_w, render_h)
+        ? (static_cast<float>(render_w) / static_cast<float>(render_h))
+        : AspectOptionToFloat(aspect_opt);
+    if (aspect < 1.5f) aspect = GetRequestedDisplayAspect(aspect_opt);
+    return aspect;
 }
 
 static bool IsGameWidescreenEnabled() {
@@ -938,16 +961,11 @@ static void UpdateDynamicPillarboxAndAspect(bool ws_menu_active) {
         uint32_t* pGsVirtualW         = reinterpret_cast<uint32_t*>(g_ExeBase + AczRva(RVA_GsVirtualWidth));
 
         int aspect_opt = GetGameAspectOption();
-        if (aspect_opt == 2 && !ws_menu_active) {
+        if (aspect_opt >= 2 && !ws_menu_active) {
             // 21:9 Ultrawide active on a non-overridden 4:3 menu (Briefing, etc.):
             uint32_t render_w = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderWidth));
             uint32_t render_h = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderHeight));
-            float aspect = (render_w > 0 && render_h > 0)
-                ? (static_cast<float>(render_w) / static_cast<float>(render_h))
-                : (21.0f / 9.0f);
-            if (aspect < 1.8f) {
-                aspect = 21.0f / 9.0f;
-            }
+            float aspect = GetDisplayAspectForDiag(aspect_opt, render_w, render_h);
 
             // Fraction of the ultrawide display occupied by a 4:3 pillarbox (4/7 = 0.57142857f for 21:9)
             float scale = (4.0f / 3.0f) / aspect;
@@ -984,6 +1002,24 @@ static void UpdateDynamicPillarboxAndAspect(bool ws_menu_active) {
             *pRight              = 0.875f;
             *pSpiderCenter       = 28672.0f;
             *pAssaultModelCenter = 1900.0f;
+        }
+        {
+            static int      s_last_opt = -1;
+            static uint32_t s_last_rw = 0, s_last_rh = 0, s_last_gsvw = 0;
+            static int      s_last_ws = -1;
+            static float    s_last_l = -1.0f, s_last_r = -1.0f;
+            uint32_t drw = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderWidth));
+            uint32_t drh = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderHeight));
+            int valid = IsPlausibleDisplaySize(drw, drh) ? 1 : 0;
+            uint32_t gsvw = *pGsVirtualW;
+            int ws = ws_menu_active ? 1 : 0;
+            if (aspect_opt != s_last_opt || drw != s_last_rw || drh != s_last_rh || gsvw != s_last_gsvw ||
+                ws != s_last_ws || *pLeft != s_last_l || *pRight != s_last_r) {
+                s_last_opt = aspect_opt; s_last_rw = drw; s_last_rh = drh; s_last_gsvw = gsvw;
+                s_last_ws = ws; s_last_l = *pLeft; s_last_r = *pRight;
+                LogMsg("[UI-DIAG] pillarbox opt=%d requested_aspect=%.4f render=%ux%u render_size_valid=%d ws_menu=%d gs_vw=%u left=%.4f right=%.4f",
+                       aspect_opt, GetRequestedDisplayAspect(aspect_opt), drw, drh, valid, ws, (unsigned)gsvw, *pLeft, *pRight);
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -1146,6 +1182,14 @@ static void ApplySwgDynamicAspectState(void* swg_instance, uint8_t* swg_buf, int
 
     uint16_t cur_width = *reinterpret_cast<const uint16_t*>(swg_buf + 0x50);
     uint16_t target_width = (target_tier == 2) ? 896u : ((target_tier == 1) ? 682u : 512u);
+    {
+        static int s_swg_last = -1;
+        int skey = target_tier * 100000 + (int)cur_width;
+        if (skey != s_swg_last) {
+            s_swg_last = skey;
+            LogMsg("[UI-DIAG] swg tier=%d cur_w=%u target_w=%u", target_tier, (unsigned)cur_width, (unsigned)target_width);
+        }
+    }
 
     if (cur_width != target_width) {
         std::string stem = ResolveSwgMenuStem(swg_buf);
@@ -1399,16 +1443,11 @@ static void* __fastcall Hook_DrawMovieQuad(void* a1, void* a2, void* a3, void* a
         float scale_x = 1.0f;
         float scale_y = 1.0f;
 
-        if (aspect_opt == 2) {
+        if (aspect_opt >= 2) {
             // 21:9 Ultrawide mode:
             uint32_t render_w = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderWidth));
             uint32_t render_h = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderHeight));
-            float aspect = (render_w > 0 && render_h > 0)
-                ? (static_cast<float>(render_w) / static_cast<float>(render_h))
-                : (21.0f / 9.0f);
-            if (aspect < 1.8f) {
-                aspect = 21.0f / 9.0f;
-            }
+            float aspect = GetDisplayAspectForDiag(aspect_opt, render_w, render_h);
             if (is_4x3_movie != 0) {
                 // Briefing (already 0.75 wide in RT 0): scale RT 0 by (16/9)/aspect (0.7619048f)
                 // so 0.75 * 16/21 = 4/7 (0.5714286f), exact 4:3 proportions inside 21:9!
@@ -1437,6 +1476,16 @@ static void* __fastcall Hook_DrawMovieQuad(void* a1, void* a2, void* a3, void* a
                 // 0.75-wide 4:3 SwapChain Scissor with proper 16:9 letterboxing!
                 scale_x = 0.75f;
                 scale_y = 0.75f;
+            }
+        }
+
+        {
+            static int s_mv_opt = -1, s_mv_4x3 = -1;
+            static float s_mv_sx = -1.0f, s_mv_sy = -1.0f;
+            int mv4x3 = (int)is_4x3_movie;
+            if (aspect_opt != s_mv_opt || mv4x3 != s_mv_4x3 || scale_x != s_mv_sx || scale_y != s_mv_sy) {
+                s_mv_opt = aspect_opt; s_mv_4x3 = mv4x3; s_mv_sx = scale_x; s_mv_sy = scale_y;
+                LogMsg("[UI-DIAG] movie opt=%d 4x3=%d scale_x=%.4f scale_y=%.4f", aspect_opt, mv4x3, scale_x, scale_y);
             }
         }
 
@@ -1480,6 +1529,17 @@ static void SyncSwgInstanceAspect(void* swg_instance, bool update_scissor) {
     g_CurrentMenuHasWsOverride.store(has_ws_override, std::memory_order_relaxed);
     if (update_scissor) {
         SetWidescreenMenuScissorOverride(has_ws_override && (target_tier > 0));
+    }
+    {
+        static std::string s_last_stem;
+        static int s_last_tier = -1, s_last_ws = -1, s_last_upd = -1;
+        int ws = has_ws_override ? 1 : 0;
+        int upd = update_scissor ? 1 : 0;
+        if (stem != s_last_stem || target_tier != s_last_tier || ws != s_last_ws || upd != s_last_upd) {
+            s_last_stem = stem; s_last_tier = target_tier; s_last_ws = ws; s_last_upd = upd;
+            LogMsg("[UI-DIAG] swg-sync stem=%s target_tier=%d has_ws_override=%d update_scissor=%d",
+                   stem.c_str(), target_tier, ws, upd);
+        }
     }
 }
 
@@ -1602,15 +1662,10 @@ static uint8_t* __fastcall Hook_LoadingScreenDraw(void* this_ptr, uint8_t* gif_b
 
             int aspect_opt = GetGameAspectOption();
             float true_virtual_w = 512.0f;
-            if (aspect_opt == 2) {
+            if (aspect_opt >= 2) {
                 uint32_t render_w = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderWidth));
-                uint32_t render_h = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderHeight));
-                float aspect = (render_w > 0 && render_h > 0)
-                    ? (static_cast<float>(render_w) / static_cast<float>(render_h))
-                    : (21.0f / 9.0f);
-                if (aspect < 1.8f) {
-                    aspect = 21.0f / 9.0f;
-                }
+            uint32_t render_h = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderHeight));
+            float aspect = GetDisplayAspectForDiag(aspect_opt, render_w, render_h);
                 true_virtual_w = 512.0f * (aspect / (4.0f / 3.0f)); // 896.0f for 21:9
             } else if (aspect_opt == 1) {
                 true_virtual_w = 512.0f * ((16.0f / 9.0f) / (4.0f / 3.0f)); // 682.666687f for 16:9
@@ -1619,7 +1674,7 @@ static uint8_t* __fastcall Hook_LoadingScreenDraw(void* this_ptr, uint8_t* gif_b
             float target_virtual_w = 512.0f;
             if (is_ws != 0) {
                 target_virtual_w = true_virtual_w;
-            } else if (aspect_opt == 2) {
+            } else if (aspect_opt >= 2) {
                 uint32_t gs_vw = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_GsVirtualWidth));
                 if (gs_vw >= 512u && gs_vw < 750u) {
                     target_virtual_w = 512.0f * (true_virtual_w / static_cast<float>(gs_vw));
@@ -1680,20 +1735,33 @@ static FnCutsceneFontDraw          g_OrigCutsceneFontDraw          = nullptr;
 
 static void ComputeCutsceneWidescreenScales(int aspect_opt, float* out_ws_16x9_to_actual_x, float* out_ws_4x3_to_actual_x) {
     float ws_16x9 = 1.0f;
-    if (aspect_opt == 2 && g_ExeBase != 0) {
+    if (aspect_opt >= 2 && g_ExeBase != 0) {
         uint32_t render_w = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderWidth));
-        uint32_t render_h = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderHeight));
-        float aspect = (render_w > 0 && render_h > 0)
-            ? (static_cast<float>(render_w) / static_cast<float>(render_h))
-            : (21.0f / 9.0f);
-        if (aspect < 1.8f) {
-            aspect = 21.0f / 9.0f;
-        }
+            uint32_t render_h = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderHeight));
+            float aspect = GetDisplayAspectForDiag(aspect_opt, render_w, render_h);
         ws_16x9 = (16.0f / 9.0f) / aspect;
     }
     if (out_ws_16x9_to_actual_x) *out_ws_16x9_to_actual_x = ws_16x9;
     if (out_ws_4x3_to_actual_x)  *out_ws_4x3_to_actual_x  = 0.75f * ws_16x9;
 }
+
+// F2B: 2D-only reference scales for 16:10 (aspect_opt == 3).
+// The 3D projection (Hook_GsBuildProjectionMatrices) still uses
+// ComputeCutsceneWidescreenScales so the 3D width stays 576. 2D elements
+// (HUD widgets, cutscene text, pause menu) keep the 16:9 reference scale
+// (1.0 / 0.75) so they are not 1.111x enlarged.
+static void Compute2DReferenceScales(int aspect_opt, float* out_ws_16x9_to_actual_x, float* out_ws_4x3_to_actual_x) {
+    float ws_16x9 = 1.0f;
+    if (aspect_opt >= 2 && aspect_opt != 3 && g_ExeBase != 0) {
+        uint32_t render_w = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderWidth));
+        uint32_t render_h = *reinterpret_cast<const uint32_t*>(g_ExeBase + AczRva(RVA_RenderHeight));
+        float aspect = GetDisplayAspectForDiag(aspect_opt, render_w, render_h);
+        ws_16x9 = (16.0f / 9.0f) / aspect;
+    }
+    if (out_ws_16x9_to_actual_x) *out_ws_16x9_to_actual_x = ws_16x9;
+    if (out_ws_4x3_to_actual_x)  *out_ws_4x3_to_actual_x  = 0.75f * ws_16x9;
+}
+
 
 static void ScaleCutsceneGifPacketsX(
     uint8_t*       gif_start,
@@ -1768,7 +1836,7 @@ static uint8_t __fastcall Hook_CutsceneSubFontDraw(
         if (is_ws != 0 && aspect_opt > 0) {
             float ws_16x9_to_actual_x = 1.0f;
             float ws_4x3_to_actual_x  = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, &ws_16x9_to_actual_x, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, &ws_16x9_to_actual_x, &ws_4x3_to_actual_x);
 
             const float   offset_x     = *reinterpret_cast<const float*>(gs_env + 0x190);
             const float   center_subpx = offset_x * 16.0f;
@@ -1862,11 +1930,16 @@ static void ScaleHudGifPacketsX(
         const float orig_anchor_px = orig_anchor_subpx * (1.0f / 16.0f) - 1792.0f;
         const float new_anchor_px  = new_anchor_subpx  * (1.0f / 16.0f) - 1792.0f;
 
+        // F2C-X: 16:10 safe-area canvas map about the screen centre (subpx 32768).
+        // Local element scaling above is unchanged; this is the canvas-level pass.
+        const float safe_x = (GetGameAspectOption() == 3) ? 0.75f : 1.0f;
+
         auto scale_subpx_u16 = [&](uint8_t* x_ptr) {
             const uint16_t x_orig = *reinterpret_cast<const uint16_t*>(x_ptr);
             const float    dx     = static_cast<float>(x_orig) - orig_anchor_subpx;
-            const int32_t  x_new  = static_cast<int32_t>(std::lroundf(new_anchor_subpx + dx * span_scale_x));
-            *reinterpret_cast<uint16_t*>(x_ptr) = static_cast<uint16_t>(std::max(0, std::min(65535, x_new)));
+            float x_new = new_anchor_subpx + dx * span_scale_x;
+            if (safe_x != 1.0f) x_new = 32768.0f + (x_new - 32768.0f) * safe_x;
+            *reinterpret_cast<uint16_t*>(x_ptr) = static_cast<uint16_t>(std::max(0, std::min(65535, static_cast<int32_t>(std::lroundf(x_new)))));
         };
 
         uint8_t* p = gif_start;
@@ -1907,8 +1980,21 @@ static void ScaleHudGifPacketsX(
                         const uint32_t scax0 = sc_x & 0x7FFu;
                         const uint32_t scax1 = (sc_x >> 16) & 0x7FFu;
                         if (!(scax0 == 0u && scax1 >= 0x1FFu)) {
-                            const int32_t nx0 = std::max(0, std::min(511, static_cast<int32_t>(std::lroundf(new_anchor_px + (static_cast<float>(scax0) - orig_anchor_px) * span_scale_x))));
-                            const int32_t nx1 = std::max(0, std::min(511, static_cast<int32_t>(std::lroundf(new_anchor_px + (static_cast<float>(scax1) - orig_anchor_px) * span_scale_x))));
+                            float f0 = new_anchor_px + (static_cast<float>(scax0) - orig_anchor_px) * span_scale_x;
+                            float f1 = new_anchor_px + (static_cast<float>(scax1) - orig_anchor_px) * span_scale_x;
+                            // F2E: the safe-area canvas map must be applied to the clip rect as well
+                            // (same space as the vertices: centre 256 in 512-space).
+                            if (safe_x != 1.0f) {
+                                f0 = 256.0f + (f0 - 256.0f) * safe_x;
+                                f1 = 256.0f + (f1 - 256.0f) * safe_x;
+                            }
+                            const int32_t nx0 = std::max(0, std::min(511, static_cast<int32_t>(std::lroundf(f0))));
+                            const int32_t nx1 = std::max(0, std::min(511, static_cast<int32_t>(std::lroundf(f1))));
+                            LogMsg("[UI-DIAG] scissor in=%u..%u local=%.2f..%.2f safe=%.2f..%.2f out=%d..%d span=%.4f",
+                                   scax0, scax1,
+                                   new_anchor_px + (static_cast<float>(scax0) - orig_anchor_px) * span_scale_x,
+                                   new_anchor_px + (static_cast<float>(scax1) - orig_anchor_px) * span_scale_x,
+                                   f0, f1, nx0, nx1, span_scale_x);
                             *reinterpret_cast<uint32_t*>(ad + 0x00) = (static_cast<uint32_t>(nx1) << 16) | static_cast<uint32_t>(nx0);
                         }
                     }
@@ -2027,7 +2113,7 @@ static void __fastcall Hook_GsBuildProjectionMatrices(uint8_t* gs_cfg) {
                 const int     aspect_opt = GetGameAspectOption();
                 const float   base_16x9_w = h * (16.0f / 9.0f); // 640.0f or 320.0f
                 float         target_w    = base_16x9_w;
-                if (is_ws != 0 && aspect_opt == 2) {
+                if (is_ws != 0 && aspect_opt >= 2) {
                     float ws_16x9_to_actual_x = 1.0f;
                     ComputeCutsceneWidescreenScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
                     if (ws_16x9_to_actual_x > 0.1f) {
@@ -2036,6 +2122,14 @@ static void __fastcall Hook_GsBuildProjectionMatrices(uint8_t* gs_cfg) {
                 }
                 *reinterpret_cast<float*>(gs_cfg + 0x00)   = target_w;
                 *reinterpret_cast<float*>(gs_cfg + 0x198)  = static_cast<float>(gs_w) / target_w;
+                {
+                    static int s_proj_last = -1;
+                    int pkey = aspect_opt * 100 + (int)target_w;
+                    if (pkey != s_proj_last) {
+                        s_proj_last = pkey;
+                        LogMsg("[UI-DIAG] proj h=%.1f gs_w=%d is_ws=%d opt=%d target_w=%.1f", h, (int)gs_w, (int)is_ws, aspect_opt, target_w);
+                    }
+                }
             } else if (g_InsideDebriefingDraw && h == 448.0f && gs_w == 512) {
                 // AVModeDebriefing::Draw 3D Tactical Map (debrief_obj + 0x3B68):
                 // Expand the 3D frustum clip planes ([gs_cfg + 0x150]) from 512.0f (4:3 pillarbox)
@@ -2161,7 +2255,7 @@ static uint8_t* __fastcall Hook_HudFixedWidget_VirtualDraw40(void* self, uint8_t
             uint16_t min_x = 0, max_x = 0;
             if (ComputeHudGifBoundsX(gif_buf, gif_end, &min_x, &max_x)) {
                 float ws_4x3_to_actual_x = 0.75f;
-                ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+                Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
                 const float anchor_subpx = 0.5f * (static_cast<float>(min_x) + static_cast<float>(max_x));
                 ScaleHudGifPacketsX(gif_buf, gif_end, anchor_subpx, anchor_subpx, ws_4x3_to_actual_x, false);
             }
@@ -2219,7 +2313,7 @@ static uint8_t* __fastcall Hook_HudScorePopupWidget_VirtualDraw40(void* self, ui
         *(reinterpret_cast<uint8_t*>(self) + 0x09) = orig_ws_byte;
         if (gif_buf != nullptr && gif_end > gif_buf) {
             float ws_4x3_to_actual_x = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
             const int32_t dx           = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(self) + 0xE0);
             const float   anchor_subpx = 30280.0f + static_cast<float>(dx * 16);
             ScaleHudGifPacketsX(gif_buf, gif_end, anchor_subpx, anchor_subpx, ws_4x3_to_actual_x, false);
@@ -2254,7 +2348,7 @@ static uint8_t* __fastcall Hook_HudCoverWidget_VirtualDraw40(void* self, uint8_t
             uint16_t min_x = 0, max_x = 0;
             if (ComputeHudGifBoundsX(gif_buf, gif_end, &min_x, &max_x)) {
                 float ws_4x3_to_actual_x = 0.75f;
-                ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+                Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
                 const float orig_left_subpx = static_cast<float>(min_x);
                 ScaleHudGifPacketsX(gif_buf, gif_end, orig_left_subpx, g_CurrentRadarLeftSubpx, ws_4x3_to_actual_x, false);
             }
@@ -2305,7 +2399,7 @@ static uint8_t* __fastcall Hook_HudRangeWidget_VirtualDraw40(void* self, uint8_t
             }
             if (gif_buf + prefix_bytes < gif_end) {
                 float ws_4x3_to_actual_x = 0.75f;
-                ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+                Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
                 ScaleHudGifPacketsX(gif_buf + prefix_bytes, gif_end, 32768.0f, 32768.0f, ws_4x3_to_actual_x, false);
             }
         }
@@ -2336,7 +2430,7 @@ static uint8_t* __fastcall Hook_HudHeadingWidget_VirtualDraw40(void* self, uint8
         *(reinterpret_cast<uint8_t*>(self) + 0x09) = orig_ws_byte;
         if (gif_buf != nullptr && gif_end > gif_buf) {
             float ws_4x3_to_actual_x = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
             const int32_t base_x     = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(self) + 0x10);
             const int32_t yaw_lag_x  = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(self) + 0x20);
             const float   center_sub = static_cast<float>((base_x + yaw_lag_x + 0x700) * 16);
@@ -2363,7 +2457,7 @@ static uint8_t* __fastcall Hook_HudFixedWidget_VirtualDraw48(void* self, uint8_t
         uint16_t min_x = 0, max_x = 0;
         if (ComputeHudGifBoundsX(gif_buf, gif_end, &min_x, &max_x)) {
             float ws_4x3_to_actual_x = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
             const float anchor_subpx = 0.5f * (static_cast<float>(min_x) + static_cast<float>(max_x));
             ScaleHudGifPacketsX(gif_buf, gif_end, anchor_subpx, anchor_subpx, ws_4x3_to_actual_x, false);
         }
@@ -2386,12 +2480,14 @@ static uint8_t* __fastcall Hook_Radar_VirtualDraw40(void* self, uint8_t* gif_buf
     if (self != nullptr && gif_buf != nullptr && gif_end > gif_buf && g_ExeBase != 0) {
         const uint8_t is_ws      = *reinterpret_cast<const uint8_t*>(g_ExeBase + AczRva(RVA_CSysDataIsWidescreen));
         const int     aspect_opt = GetGameAspectOption();
-        if (is_ws != 0 && aspect_opt == 2) {
+        if (is_ws != 0 && aspect_opt >= 2) {
             float ws_16x9_to_actual_x = 1.0f;
-            ComputeCutsceneWidescreenScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
+            Compute2DReferenceScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
             const int32_t rx = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(self) + 0x20);
             const int32_t rw = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(self) + 0x28);
             const float   radar_center_subpx = (static_cast<float>(rx) + static_cast<float>(rw) * 0.5f + 1792.0f) * 16.0f;
+            LogMsg("[UI-DIAG] radar opt=%d is_ws=%u rx=%d rw=%d center_subpx=%.1f ws16x9=%.4f gifbytes=%d",
+                   aspect_opt, (unsigned)is_ws, (int)rx, (int)rw, radar_center_subpx, ws_16x9_to_actual_x, (int)(gif_end - gif_buf));
             ScaleHudGifPacketsX(gif_buf, gif_end, radar_center_subpx, radar_center_subpx, ws_16x9_to_actual_x, true);
         }
     }
@@ -2420,7 +2516,7 @@ static uint8_t __fastcall Hook_RadioSubFontDraw(
         const int     aspect_opt = GetGameAspectOption();
         if (is_ws != 0 && aspect_opt > 0) {
             float ws_4x3_to_actual_x = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
             ScaleHudGifPacketsX(gif_before, gif_after, 32768.0f, 32768.0f, ws_4x3_to_actual_x, false);
         }
     }
@@ -2474,9 +2570,9 @@ static uint8_t* __fastcall Hook_CHudManagerDraw(uint8_t* hud_mgr, uint8_t* gif_b
                         rx = static_cast<float>(*reinterpret_cast<const int32_t*>(r0 + 0x20));
                         rw = static_cast<float>(*reinterpret_cast<const int32_t*>(r0 + 0x28));
                     }
-                    if (aspect_opt == 2) {
+                    if (aspect_opt >= 2) {
                         float ws_16x9_to_actual_x = 1.0f;
-                        ComputeCutsceneWidescreenScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
+                        Compute2DReferenceScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
                         const float radar_center_px = rx + rw * 0.5f;
                         const float radar_left_px   = radar_center_px - (rw * 0.5f) * ws_16x9_to_actual_x;
                         g_CurrentRadarLeftSubpx     = (radar_left_px + 1792.0f) * 16.0f;
@@ -2563,9 +2659,9 @@ static uint8_t* __fastcall Hook_PauseMenuDraw(void* self, uint8_t* gif_buf, void
     if (gif_buf != nullptr && gif_end > gif_buf && g_ExeBase != 0) {
         const uint8_t is_ws      = *reinterpret_cast<const uint8_t*>(g_ExeBase + AczRva(RVA_CSysDataIsWidescreen));
         const int     aspect_opt = GetGameAspectOption();
-        if (is_ws != 0 && aspect_opt == 2) {
+        if (is_ws != 0 && aspect_opt >= 2) {
             float ws_16x9_to_actual_x = 1.0f;
-            ComputeCutsceneWidescreenScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
+            Compute2DReferenceScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
             ScaleHudGifPacketsX(gif_buf, gif_end, 32768.0f, 32768.0f, ws_16x9_to_actual_x, true);
         }
     }
@@ -2581,9 +2677,9 @@ static uint8_t* __fastcall Hook_PauseSubMenuDraw(void* self, uint8_t* gif_buf, v
     if (gif_buf != nullptr && gif_end > gif_buf && g_ExeBase != 0) {
         const uint8_t is_ws      = *reinterpret_cast<const uint8_t*>(g_ExeBase + AczRva(RVA_CSysDataIsWidescreen));
         const int     aspect_opt = GetGameAspectOption();
-        if (is_ws != 0 && aspect_opt == 2) {
+        if (is_ws != 0 && aspect_opt >= 2) {
             float ws_16x9_to_actual_x = 1.0f;
-            ComputeCutsceneWidescreenScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
+            Compute2DReferenceScales(aspect_opt, &ws_16x9_to_actual_x, nullptr);
             ScaleHudGifPacketsX(gif_buf, gif_end, 32768.0f, 32768.0f, ws_16x9_to_actual_x, true);
         }
     }
@@ -2646,7 +2742,7 @@ static uint8_t* __fastcall Hook_HudDrawTextLeft(
     uint8_t* gif_end = g_OrigHudDrawTextLeft(font_mgr, gif_buf, a3, anchor_x, anchor_y, spacing, tex_desc, rgba_ptr, str);
     if (do_scale && gif_buf != nullptr && gif_end > gif_buf) {
         float ws_4x3_to_actual_x = 0.75f;
-        ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+        Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
         const float anchor_subpx = static_cast<float>(anchor_x);
         ScaleHudGifPacketsX(gif_buf, gif_end, anchor_subpx, anchor_subpx, ws_4x3_to_actual_x, false);
     }
@@ -2686,7 +2782,7 @@ static uint8_t* __fastcall Hook_HudDrawTextRight(
     uint8_t* gif_end = g_OrigHudDrawTextRight(font_mgr, gif_buf, a3, anchor_x, anchor_y, spacing, tex_desc, rgba_ptr, str);
     if (do_scale && gif_buf != nullptr && gif_end > gif_buf) {
         float ws_4x3_to_actual_x = 0.75f;
-        ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+        Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
         const float anchor_subpx = static_cast<float>(anchor_x);
         ScaleHudGifPacketsX(gif_buf, gif_end, anchor_subpx, anchor_subpx, ws_4x3_to_actual_x, false);
     }
@@ -2704,7 +2800,7 @@ static uint8_t* __fastcall Hook_HudStatusAlerts(void* hud_mgr, uint8_t* gif_buf,
         const int     aspect_opt = GetGameAspectOption();
         if (is_ws != 0 && aspect_opt > 0) {
             float ws_4x3_to_actual_x = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
             ScaleHudGifPacketsX(gif_buf, gif_end, 32768.0f, 32768.0f, ws_4x3_to_actual_x, false);
         }
     }
@@ -2722,7 +2818,7 @@ static uint8_t* __fastcall Hook_HudBottomMessage(void* hud_mgr, uint8_t* gif_buf
         const int     aspect_opt = GetGameAspectOption();
         if (is_ws != 0 && aspect_opt > 0) {
             float ws_4x3_to_actual_x = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
             ScaleHudGifPacketsX(gif_buf, gif_end, 32768.0f, 32768.0f, ws_4x3_to_actual_x, false);
         }
     }
@@ -2740,7 +2836,7 @@ static uint8_t* __fastcall Hook_HudCountdown(void* hud_mgr, uint8_t* gif_buf) {
         const int     aspect_opt = GetGameAspectOption();
         if (is_ws != 0 && aspect_opt > 0) {
             float ws_4x3_to_actual_x = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
             ScaleHudGifPacketsX(gif_buf, gif_end, 32768.0f, 32768.0f, ws_4x3_to_actual_x, false);
         }
     }
@@ -2769,7 +2865,7 @@ static uint8_t* __fastcall Hook_HudDrawTextFloat(
             uint16_t min_x = 0, max_x = 0;
             if (ComputeHudGifBoundsX(gif_buf, gif_end, &min_x, &max_x)) {
                 float ws_4x3_to_actual_x = 0.75f;
-                ComputeCutsceneWidescreenScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
+                Compute2DReferenceScales(aspect_opt, nullptr, &ws_4x3_to_actual_x);
                 const float anchor_subpx = 0.5f * (static_cast<float>(min_x) + static_cast<float>(max_x));
                 ScaleHudGifPacketsX(gif_buf, gif_end, anchor_subpx, anchor_subpx, ws_4x3_to_actual_x, false);
             }
@@ -2794,10 +2890,10 @@ static uint8_t __fastcall Hook_CutsceneSubFontDrawEmblem(
         const int aspect_opt = GetGameAspectOption();
         // Squadron Emblem (align_mode 6) is already fitted for 16:9; in 21:9 (aspect_opt == 2),
         // map its X coordinates into the 16:9 frame so it stays circular and aligned with GALM / Ustio Air Force:
-        if (is_ws != 0 && aspect_opt == 2) {
+        if (is_ws != 0 && aspect_opt >= 2) {
             float ws_16x9_to_actual_x = 1.0f;
             float ws_4x3_to_actual_x  = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, &ws_16x9_to_actual_x, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, &ws_16x9_to_actual_x, &ws_4x3_to_actual_x);
 
             const float offset_x     = *reinterpret_cast<const float*>(gs_env + 0x190);
             const float center_subpx = offset_x * 16.0f;
@@ -2825,7 +2921,7 @@ static uint8_t __fastcall Hook_CutsceneFontDraw(
         if ((is_ws != 0 || is_fmv_ws != 0) && aspect_opt > 0) {
             float ws_16x9_to_actual_x = 1.0f;
             float ws_4x3_to_actual_x  = 0.75f;
-            ComputeCutsceneWidescreenScales(aspect_opt, &ws_16x9_to_actual_x, &ws_4x3_to_actual_x);
+            Compute2DReferenceScales(aspect_opt, &ws_16x9_to_actual_x, &ws_4x3_to_actual_x);
 
             const float   offset_x    = *reinterpret_cast<const float*>(gs_env + 0x190);
             const float   center_subpx = offset_x * 16.0f;
@@ -2877,19 +2973,49 @@ static void ApplyEngine21x9AspectPatches() {
         return true;
     };
 
-    // 1. RVA 0x189C3A (19 bytes): mov [rcx+0x24], edx; lea ecx, [rdx*4+12]; cmp edx, 2; sete al; add cl, al; nop
+    // 1. RVA 0x189C3A (19 bytes): OptionSetAspectImpl aspect numerator.
+    //    Redirects to a code stub in the pillarbox cave (RVA_PillarboxDataCave + 0x40):
+    //    4-entry numerator table (4:3=60, 16:9=80, 21:9=105, 16:10=72), width = h * num / 45
+    //    (16:10 = 72/45 = 1.6 exactly; 4:3/16:9/21:9 stay 12/16/21 over 9).
     {
         uint8_t* p = reinterpret_cast<uint8_t*>(g_ExeBase + AczRva(0x189C3A));
         if ((p[0] == 0x83 && p[1] == 0xFA && p[2] == 0x01) || (p[0] == 0xE9)) {
-            static const uint8_t kSetAspect21x9[19] = {
-                0x89, 0x51, 0x24,                               // mov [rcx+0x24], edx
-                0x8D, 0x0C, 0x95, 0x0C, 0x00, 0x00, 0x00,       // lea ecx, [rdx*4 + 12]
-                0x83, 0xFA, 0x02,                               // cmp edx, 2
-                0x0F, 0x94, 0xC0,                               // sete al
-                0x00, 0xC1,                                     // add cl, al
-                0x90                                            // nop
+            uint8_t* stub = reinterpret_cast<uint8_t*>(g_ExeBase + AczRva(RVA_PillarboxDataCave + 0x40));
+            // Width = height * numerator / 45 by unsigned div (fixes the signed-magic bug):
+            //   60/45=4:3, 80/45=16:9, 105/45=21:9, 72/45=16:10.
+            uint8_t stub_code[52] = {
+                0x48, 0x8D, 0x0D, 0x1D, 0x00, 0x00, 0x00,   // lea rcx,[rip+0x1D] (table = stub+0x24)
+                0x8B, 0x0C, 0x91,                           // mov ecx,[rcx+rdx*4]
+                0x41, 0x0F, 0xAF, 0xC8,                     // imul ecx,r8d
+                0x89, 0xC8,                                 // mov eax,ecx
+                0x31, 0xD2,                                 // xor edx,edx
+                0xB9, 0x2D, 0x00, 0x00, 0x00,               // mov ecx,45
+                0xF7, 0xF1,                                 // div ecx
+                0x41, 0x89, 0xC1,                           // mov r9d,eax
+                0x44, 0x89, 0xC8,                           // mov eax,r9d
+                0xE9, 0x00, 0x00, 0x00, 0x00,               // jmp rel32 -> 0x189CAA (patched below)
+                0x3C, 0x00, 0x00, 0x00,                     // 60  (table)
+                0x50, 0x00, 0x00, 0x00,                     // 80
+                0x69, 0x00, 0x00, 0x00,                     // 105
+                0x48, 0x00, 0x00, 0x00                      // 72
             };
-            patch_bytes(0x189C3A, kSetAspect21x9, sizeof(kSetAspect21x9));
+            uint8_t* back = reinterpret_cast<uint8_t*>(g_ExeBase + AczRva(0x189C6A));
+            const int32_t rel_back = static_cast<int32_t>(back - (stub + 36));
+            std::memcpy(stub_code + 32, &rel_back, 4);
+            DWORD old_prot = 0;
+            if (VirtualProtect(stub, sizeof(stub_code), PAGE_EXECUTE_READWRITE, &old_prot)) {
+                std::memcpy(stub, stub_code, sizeof(stub_code));
+                FlushInstructionCache(GetCurrentProcess(), stub, sizeof(stub_code));
+            }
+            uint8_t new_patch[19] = {
+                0x89, 0x51, 0x24,                           // mov [rcx+0x24], edx
+                0xE9, 0x00, 0x00, 0x00, 0x00,               // jmp rel32 -> stub (patched below)
+                0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+                0x90, 0x90, 0x90, 0x90
+            };
+            const int32_t rel_stub = static_cast<int32_t>(stub - (p + 8));
+            std::memcpy(new_patch + 4, &rel_stub, 4);
+            patch_bytes(0x189C3A, new_patch, sizeof(new_patch));
         }
     }
 
@@ -2976,7 +3102,10 @@ static void ApplyEngine21x9AspectPatches() {
 
     float* pLeft = reinterpret_cast<float*>(g_ExeBase + AczRva(RVA_PillarboxDataCave));
     DWORD old_data_prot = 0;
-    if (VirtualProtect(pLeft, 32, PAGE_READWRITE, &old_data_prot)) {
+    // NOTE: the cave page also hosts the 16:10 aspect stub at cave+0x40 (RVA 0x30B580).
+    // VirtualProtect acts on whole pages, so this must keep PAGE_EXECUTE_READWRITE or
+    // the stub loses execute permission and the game dies with a DEP violation (c0000005/8).
+    if (VirtualProtect(pLeft, 32, PAGE_EXECUTE_READWRITE, &old_data_prot)) {
         pLeft[0] = 0.125f;    // Initial default: stock scissor left fraction
         pLeft[1] = 0.875f;    // Initial default: stock scissor right fraction
         pLeft[2] = 28672.0f;  // Initial default: stock spider center X (28672.0f = 1792.0 * 16.0)
@@ -3093,6 +3222,26 @@ static void ApplyEngine21x9AspectPatches() {
         if (pSc[0] == 0x0F && pSc[1] == 0x85 && pSc[2] == 0xD2 && pSc[3] == 0x00 && pSc[4] == 0x00 && pSc[5] == 0x00) {
             static const uint8_t kJmpDynamicScissor[6] = { 0xE9, 0xD3, 0x00, 0x00, 0x00, 0x90 };
             patch_bytes(RVA_ScissorRadarBypass, kJmpDynamicScissor, sizeof(kJmpDynamicScissor));
+        }
+    }
+
+    // 13. Accept 2560x1600 (16:10) from setting.ini "Resolution=".
+    //     Stock parser only accepts heights {2160,1800,1440,1152,1080,900,720} and ratio 16:9 or 4:3;
+    //     anything else (e.g. 2560x1600) silently falls back to 1280x720 -> game window becomes 1280x720.
+    //     v2 RVAs 0x2240D4 / 0x224154 (v1 0x2227D4 / 0x222854):
+    //       - cmp r9d, 0x870 (2160) -> cmp r9d, 0x640 (1600)  (1600 replaces 2160 in the height list)
+    //       - jne after the 4:3 ratio check -> nop nop (accept 16:10 too)
+    {
+        uint8_t* pH = reinterpret_cast<uint8_t*>(g_ExeBase + AczRva(0x2227D4));
+        if (pH[0] == 0x41 && pH[1] == 0x81 && pH[2] == 0xF9 && pH[3] == 0x70 && pH[4] == 0x08 &&
+            pH[5] == 0x00 && pH[6] == 0x00) {
+            static const uint8_t kHeight1600[2] = { 0x40, 0x06 }; // 0x640 = 1600
+            patch_bytes(0x2227D4 + 3, kHeight1600, 2);
+        }
+        uint8_t* pJ = reinterpret_cast<uint8_t*>(g_ExeBase + AczRva(0x222854));
+        if (pJ[0] == 0x75 && pJ[1] == 0x0A) {
+            static const uint8_t kNop2[2] = { 0x90, 0x90 };
+            patch_bytes(0x222854, kNop2, 2);
         }
     }
 
@@ -3829,6 +3978,7 @@ static void __fastcall Hook_SwgOptionSetAspect(void* rcx, void* rdx, void* r8, i
     if (r9 != nullptr) {
         int32_t aspect = *r9;
         if (aspect >= 0 && aspect <= 2) {
+            if (g_ScreenAspect == 3) LogMsg("[Enhancer] WARNING: in-game SCREEN SIZE menu changed 16:10 (ScreenAspect=3) to %d.", aspect);
             g_ScreenAspect = aspect;
             SaveScreenAspectToIni(g_ScreenAspect);
             if (g_ExeBase != 0) {
@@ -4436,7 +4586,7 @@ extern "C" __declspec(dllexport) void __fastcall AczEnhancer_WriteStateSummary(c
     if (!rf) return;
 
     const int aspect_opt = GetGameAspectOption();
-    const char* aspect_str = (aspect_opt == 2) ? "21:9 (Ultrawide)" : ((aspect_opt == 1) ? "16:9 (Widescreen)" : "4:3 (Standard)");
+    const char* aspect_str = (aspect_opt == 3) ? "16:10 (2560x1600)" : ((aspect_opt == 2) ? "21:9 (Ultrawide)" : ((aspect_opt == 1) ? "16:9 (Widescreen)" : "4:3 (Standard)"));
 
     const char* fast_str =
         (g_FastStartup == 1) ? "LEVEL 1 (Skip Launcher/PadManual + Press-to-Skip Logos -> Title)" :
